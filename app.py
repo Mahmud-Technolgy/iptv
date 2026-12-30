@@ -18,10 +18,10 @@ SOURCE_HOST = SOURCE_BASE.split("//", 1)[-1].split("/", 1)[0]
 HEADERS = {
     "User-Agent": "VLC/3.0.18",
     "Referer": SOURCE_BASE + "/",
-    "Accept-Encoding": "identity",   # avoid gzip on video streams
+    "Accept-Encoding": "identity",
 }
 
-# ---------- HTTP session with connection pooling + retry ----------
+# ---------- HTTP session with pooling + retry ----------
 _session = requests.Session()
 _adapter = HTTPAdapter(
     pool_connections=50,
@@ -37,7 +37,7 @@ _session.mount("http://", _adapter)
 _session.mount("https://", _adapter)
 _session.headers.update(HEADERS)
 
-# ---------- simple in-process TTL cache ----------
+# ---------- in-process TTL cache ----------
 _cache = {}
 _cache_lock = threading.Lock()
 
@@ -50,7 +50,7 @@ def cache_get(key, ttl=300):
 
 def cache_set(key, value):
     with _cache_lock:
-        if len(_cache) > 200:          # crude eviction
+        if len(_cache) > 300:
             _cache.clear()
         _cache[key] = (time.time(), value)
 
@@ -74,14 +74,25 @@ def health():
     return jsonify(ok=True, time=time.time())
 
 
+# ==================== CATEGORIES ====================
+
 @app.route("/api/categories")
 def categories():
-    key = "cats"
+    """Movie categories. Kept for backward compatibility."""
+    return _categories("get_vod_categories", "cats:vod")
+
+
+@app.route("/api/series/categories")
+def series_categories():
+    """Series categories."""
+    return _categories("get_series_categories", "cats:series")
+
+
+def _categories(action, key):
     cached = cache_get(key, ttl=600)
     if cached is not None:
         return jsonify(cached)
-
-    url, params = api_url("get_vod_categories")
+    url, params = api_url(action)
     r = _session.get(url, params=params, timeout=15)
     arr = r.json()
     data = [{"id": str(c["category_id"]), "name": c["category_name"]} for c in arr]
@@ -89,9 +100,10 @@ def categories():
     return jsonify(data)
 
 
+# ==================== MOVIES ====================
+
 def _load_streams(category=None):
-    """Fetch + cache the full VOD stream list per category."""
-    key = f"streams:{category or 'all'}"
+    key = f"streams:vod:{category or 'all'}"
     cached = cache_get(key, ttl=300)
     if cached is not None:
         return cached
@@ -102,7 +114,6 @@ def _load_streams(category=None):
     url, p = api_url("get_vod_streams", **params)
     r = _session.get(url, params=p, timeout=30)
     all_items = r.json()
-
     playable = [m for m in all_items if m.get("container_extension") in ("mp4", "m3u8")]
     cache_set(key, playable)
     return playable
@@ -116,27 +127,12 @@ def movies():
     limit = min(60, max(1, int(request.args.get("limit", 24))))
 
     playable = _load_streams(category)
-
     if search:
         playable = [m for m in playable if search in m.get("name", "").lower()]
 
     total = len(playable)
     start = (page - 1) * limit
-    items = []
-    for m in playable[start:start + limit]:
-        items.append({
-            "id": m["stream_id"],
-            "name": m["name"],
-            "poster": m.get("stream_icon"),
-            "rating": float(m.get("rating") or 0),
-            "rating5": float(m.get("rating_5based") or 0),
-            "tmdb": m.get("tmdb"),
-            "trailer": m.get("trailer") or None,
-            "category": str(m.get("category_id")),
-            "ext": m["container_extension"],
-            "added": int(m.get("added") or 0),
-            "play_url": f"/api/play?id={m['stream_id']}&ext={m['container_extension']}",
-        })
+    items = [_movie_item(m) for m in playable[start:start + limit]]
 
     resp = jsonify({
         "page": page, "limit": limit, "total": total,
@@ -145,6 +141,22 @@ def movies():
     })
     resp.headers["Cache-Control"] = "public, max-age=60"
     return resp
+
+
+def _movie_item(m):
+    return {
+        "id": m["stream_id"],
+        "name": m["name"],
+        "poster": m.get("stream_icon"),
+        "rating": float(m.get("rating") or 0),
+        "rating5": float(m.get("rating_5based") or 0),
+        "tmdb": m.get("tmdb"),
+        "trailer": m.get("trailer") or None,
+        "category": str(m.get("category_id")),
+        "ext": m["container_extension"],
+        "added": int(m.get("added") or 0),
+        "play_url": f"/api/play?id={m['stream_id']}&ext={m['container_extension']}",
+    }
 
 
 @app.route("/api/movie")
@@ -186,16 +198,146 @@ def movie():
     return jsonify(data)
 
 
-@app.route("/api/play")
-def play():
-    mid = request.args.get("id", "")
+# ==================== SERIES ====================
+
+def _load_series(category=None):
+    key = f"streams:series:{category or 'all'}"
+    cached = cache_get(key, ttl=300)
+    if cached is not None:
+        return cached
+
+    params = {}
+    if category:
+        params["category_id"] = category
+    url, p = api_url("get_series", **params)
+    r = _session.get(url, params=p, timeout=30)
+    all_items = r.json()
+    cache_set(key, all_items)
+    return all_items
+
+
+@app.route("/api/series")
+def series_list():
+    category = request.args.get("category")
+    search = (request.args.get("search") or "").lower()
+    page = max(1, int(request.args.get("page", 1)))
+    limit = min(60, max(1, int(request.args.get("limit", 24))))
+
+    all_items = _load_series(category)
+    if search:
+        all_items = [s for s in all_items if search in s.get("name", "").lower()]
+
+    total = len(all_items)
+    start = (page - 1) * limit
+    items = [_series_item(s) for s in all_items[start:start + limit]]
+
+    resp = jsonify({
+        "page": page, "limit": limit, "total": total,
+        "total_pages": (total + limit - 1) // limit,
+        "items": items,
+    })
+    resp.headers["Cache-Control"] = "public, max-age=60"
+    return resp
+
+
+def _series_item(s):
+    return {
+        "id": s.get("series_id"),
+        "name": s.get("name"),
+        "poster": s.get("cover") or s.get("stream_icon"),
+        "plot": s.get("plot"),
+        "cast": s.get("cast"),
+        "director": s.get("director"),
+        "genre": s.get("genre"),
+        "release": s.get("releaseDate") or s.get("release_date"),
+        "rating": float(s.get("rating") or 0),
+        "rating5": float(s.get("rating_5based") or 0),
+        "tmdb": s.get("tmdb"),
+        "trailer": s.get("youtube_trailer") or None,
+        "episode_run_time": s.get("episode_run_time"),
+        "category": str(s.get("category_id")),
+        "added": int(s.get("last_modified") or 0),
+        "info_url": f"/api/series/info?id={s.get('series_id')}",
+    }
+
+
+@app.route("/api/series/info")
+def series_info():
+    sid = request.args.get("id", "")
+    if not sid.isdigit():
+        return jsonify(error="invalid id"), 400
+
+    key = f"series:info:{sid}"
+    cached = cache_get(key, ttl=600)
+    if cached is not None:
+        return jsonify(cached)
+
+    url, p = api_url("get_series_info", series_id=sid)
+    r = _session.get(url, params=p, timeout=20)
+    info = r.json()
+    if info.get("error"):
+        return jsonify(error=info["error"]), 404
+
+    # seasons: source returns episodes keyed by season number
+    episodes_raw = info.get("episodes") or {}
+    seasons = []
+    for season_num, eps in episodes_raw.items():
+        season_eps = []
+        for e in eps:
+            ext = e.get("container_extension") or "mp4"
+            season_eps.append({
+                "id": e.get("id"),
+                "episode_num": int(e.get("episode_num") or 0),
+                "title": e.get("title"),
+                "container_extension": ext,
+                "season": int(e.get("season") or season_num),
+                "rating": float(e.get("rating") or 0),
+                "plot": e.get("plot"),
+                "duration": e.get("duration"),
+                "poster": e.get("movie_image") or e.get("info", {}).get("movie_image"),
+                "play_url": f"/api/series/play?id={e.get('id')}&ext={ext}",
+            })
+        season_eps.sort(key=lambda x: x["episode_num"])
+        seasons.append({
+            "season": int(season_num),
+            "episodes": season_eps,
+        })
+    seasons.sort(key=lambda x: x["season"])
+
+    data = {
+        "id": int(sid),
+        "name": info.get("info", {}).get("name") or info.get("name"),
+        "poster": info.get("info", {}).get("cover") or info.get("cover"),
+        "plot": info.get("info", {}).get("plot"),
+        "cast": info.get("info", {}).get("cast"),
+        "director": info.get("info", {}).get("director"),
+        "genre": info.get("info", {}).get("genre"),
+        "release": info.get("info", {}).get("releaseDate"),
+        "rating": float(info.get("info", {}).get("rating") or 0),
+        "tmdb": info.get("info", {}).get("tmdb_id"),
+        "seasons": seasons,
+    }
+    cache_set(key, data)
+    return jsonify(data)
+
+
+@app.route("/api/series/play")
+def series_play():
+    """Play a single episode."""
+    eid = request.args.get("id", "")
     ext = request.args.get("ext", "")
-    if not mid.isdigit():
+    if not eid.isdigit():
         return jsonify(error="invalid id"), 400
     if ext not in ("mp4", "m3u8", "mkv"):
         return jsonify(error="unsupported ext"), 400
 
-    target = f"{SOURCE_BASE}/movie/{SOURCE_USER}/{SOURCE_PASS}/{mid}.{ext}"
+    target = f"{SOURCE_BASE}/series/{SOURCE_USER}/{SOURCE_PASS}/{eid}.{ext}"
+    return _stream_proxy(target, ext)
+
+
+# ==================== SHARED STREAM PROXY ====================
+
+def _stream_proxy(target, ext):
     h = dict(HEADERS)
     if request.headers.get("Range"):
         h["Range"] = request.headers["Range"]
@@ -220,14 +362,14 @@ def play():
             stream_with_context(upstream.iter_content(chunk_size=256 * 1024)),
             content_type="application/octet-stream",
             headers={
-                "Content-Disposition": f'attachment; filename="{mid}.mkv"',
+                "Content-Disposition": f'attachment; filename="{target.split("/")[-1]}"',
                 "Cache-Control": "public, max-age=3600",
             },
         )
 
     out_headers = {
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=3600",   # CDN caches 1 hour
+        "Cache-Control": "public, max-age=3600",
     }
     if upstream.headers.get("Content-Length"):
         out_headers["Content-Length"] = upstream.headers["Content-Length"]
@@ -240,6 +382,19 @@ def play():
         content_type=ct or "video/mp4",
         headers=out_headers,
     )
+
+
+@app.route("/api/play")
+def play():
+    mid = request.args.get("id", "")
+    ext = request.args.get("ext", "")
+    if not mid.isdigit():
+        return jsonify(error="invalid id"), 400
+    if ext not in ("mp4", "m3u8", "mkv"):
+        return jsonify(error="unsupported ext"), 400
+
+    target = f"{SOURCE_BASE}/movie/{SOURCE_USER}/{SOURCE_PASS}/{mid}.{ext}"
+    return _stream_proxy(target, ext)
 
 
 @app.route("/api/proxy")
@@ -267,6 +422,10 @@ def index():
             "/api/movies?page=1&limit=24",
             "/api/movie?id=1149803",
             "/api/play?id=1149803&ext=mp4",
+            "/api/series/categories",
+            "/api/series?page=1&limit=24",
+            "/api/series/info?id=123",
+            "/api/series/play?id=456&ext=mp4",
         ],
     })
 
